@@ -1,0 +1,9 @@
+# Goal
+int32 repeats
+---
+# Result: when to hit, in seconds from the start
+float64[] hit_times
+float64 bpm
+---
+# Feedback: progress messages while the server works
+string status

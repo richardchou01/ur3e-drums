@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+import argparse
+import time
+
+import numpy as np
+import rclpy
+import sounddevice as sd
+from rclpy.node import Node
+from scipy.io import wavfile
+from scipy.signal import find_peaks, stft
+from std_msgs.msg import Float64MultiArray
+
+record_seconds = 5.0  # listening time
+buffer_seconds = 1.0  # buffer time for compute and communication
+play_seconds = 5.0  # how long the arm gets to play back what it heard
+lead = 0.5  # the client needs this long to start a trajectory
+
+low_hz, high_hz = 40, 10000
+sensitivity = 12
+min_gap = 0.1
+
+
+def to_mono_float(data):
+    data = data.astype(np.float32)
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    return data / (np.max(np.abs(data)) + 1e-12)
+
+
+def detect_hits(audio, sample_rate):
+    nperseg, hop = 1024, 256
+    frequencies, times, Zxx = stft(
+        audio, fs=sample_rate, nperseg=nperseg, noverlap=nperseg - hop
+    )
+    band = (frequencies >= low_hz) & (frequencies <= high_hz)
+    logmag = np.log1p(100 * np.abs(Zxx[band, :]))
+
+    lag = 3
+    prev = np.maximum.reduce([np.roll(logmag, k, axis=1) for k in range(1, lag + 1)])
+    flux = np.maximum(logmag - prev, 0).sum(axis=0)
+    flux[:lag] = 0
+
+    noise = np.median(np.abs(flux - np.median(flux)))
+    height = np.median(flux) + sensitivity * noise
+    frame_dt = times[1] - times[0]
+    peaks, _ = find_peaks(flux, height=height, distance=max(1, int(min_gap / frame_dt)))
+    return [float(t) for t in times[peaks] if t < record_seconds]
+
+
+class FileSource:
+    def __init__(self, path):
+        try:
+            self.sample_rate, data = wavfile.read(path)
+        except FileNotFoundError:
+            raise SystemExit(
+                f"Couldn't find {path}. Give another file with --wav, or use --source mic"
+            )
+        self.clip = to_mono_float(data)[: int(record_seconds * self.sample_rate)]
+        self.description = (
+            f"{path} (first {len(self.clip) / self.sample_rate:.1f} s, repeated)"
+        )
+
+    def record(self):
+        time.sleep(record_seconds)  # take as long as a real recording would
+        return self.clip, self.sample_rate
+
+
+class MicSource:
+    def __init__(self, device=None, sample_rate=44100):
+        self.sd, self.device, self.sample_rate = sd, device, sample_rate
+        name = sd.query_devices(device, "input")["name"]
+        self.description = f"microphone '{name}'"
+
+    def record(self):
+        audio = self.sd.rec(
+            int(record_seconds * self.sample_rate),
+            samplerate=self.sample_rate,
+            channels=1,
+            dtype="float32",
+            device=self.device,
+        )
+        self.sd.wait()  # blocks for the whole recording
+        return to_mono_float(audio[:, 0]), self.sample_rate
+
+
+class AudioPublisher(Node):
+    def __init__(self, source):
+        super().__init__("audio_publisher")
+        self.pub = self.create_publisher(Float64MultiArray, "hit_times", 10)
+        self.source = source
+        self.get_logger().info(f"Audio publisher ready, using {source.description}")
+
+    def run_once(self):
+        # record
+        self.get_logger().info(f"Listening ({record_seconds:.0f} s)...")
+        audio, sample_rate = self.source.record()
+        recorded_at = time.monotonic()
+
+        # buffer: compute, then publish lead s before the buffer ends
+        hits = detect_hits(audio, sample_rate)
+        time.sleep(max(0.0, recorded_at + buffer_seconds - lead - time.monotonic()))
+        self.pub.publish(Float64MultiArray(data=hits))
+        self.get_logger().info(
+            f"Heard {len(hits)} hits: " + ", ".join(f"{t:.2f}" for t in hits)
+        )
+
+        # robot plays (5 s), buffer (1 s), then the next recording
+        time.sleep(
+            max(
+                0.0,
+                recorded_at
+                + buffer_seconds
+                + play_seconds
+                + buffer_seconds
+                - time.monotonic(),
+            )
+        )
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument(
+        "--source",
+        choices=["file", "mic"],
+        default="file",
+        help="where the audio comes from (default: file)",
+    )
+    p.add_argument(
+        "--wav",
+        default="output.wav",
+        help="wav file for --source file (default: output.wav)",
+    )
+    p.add_argument(
+        "--device",
+        type=int,
+        help="microphone number for --source mic "
+        "(list them: pixi run python3 -m sounddevice)",
+    )
+    args = p.parse_args()
+
+    source = MicSource(args.device) if args.source == "mic" else FileSource(args.wav)
+
+    rclpy.init()
+    node = AudioPublisher(source)
+    try:
+        while rclpy.ok():
+            node.run_once()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()
