@@ -20,6 +20,18 @@ sensitivity = 12
 min_gap = 0.1
 
 
+def banner(text, color="1;37"):
+    """Big, coloured phase cue on stdout, readable on camera."""
+    line = "=" * 40
+    print(f"\n\033[{color}m{line}\n   {text}\n{line}\033[0m", flush=True)
+
+
+def countdown():
+    for n in (3, 2, 1):
+        print(f"\033[1;33m   {n}...\033[0m", flush=True)
+        time.sleep(0.5)
+
+
 def to_mono_float(data):
     data = data.astype(np.float32)
     if data.ndim > 1:
@@ -92,9 +104,12 @@ class AudioPublisher(Node):
 
     def run_once(self):
         # record
-        self.get_logger().info(f"Listening ({record_seconds:.0f} s)...")
+        banner("GET READY", "1;33")
+        countdown()
+        banner(f">>> YOUR TURN - PLAY NOW ({record_seconds:.0f} s) <<<", "1;32")
         audio, sample_rate = self.source.record()
         recorded_at = time.monotonic()
+        banner("STOP - listening done", "1;31")
 
         # buffer: compute, then publish lead s before the buffer ends
         hits = detect_hits(audio, sample_rate)
@@ -103,6 +118,10 @@ class AudioPublisher(Node):
         self.get_logger().info(
             f"Heard {len(hits)} hits: " + ", ".join(f"{t:.2f}" for t in hits)
         )
+        if hits:
+            banner(f"ROBOT'S TURN - {len(hits)} hits", "1;36")
+        else:
+            banner("Heard nothing - play louder or lower --sensitivity", "1;31")
 
         # robot plays (5 s), buffer (1 s), then the next recording
         time.sleep(
@@ -118,6 +137,7 @@ class AudioPublisher(Node):
 
 
 def main():
+    global sensitivity
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -138,13 +158,29 @@ def main():
         help="microphone number for --source mic "
         "(list them: pixi run python3 -m sounddevice)",
     )
+    p.add_argument(
+        "--sensitivity",
+        type=float,
+        default=sensitivity,
+        help="hit threshold; lower hears quieter hits, higher ignores room noise "
+        f"(default: {sensitivity})",
+    )
+    p.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="start listening right away instead of waiting for Enter",
+    )
     args = p.parse_args()
+    sensitivity = args.sensitivity  # detect_hits reads the module value
 
     source = MicSource(args.device) if args.source == "mic" else FileSource(args.wav)
 
     rclpy.init()
     node = AudioPublisher(source)
     try:
+        if not args.no_wait:
+            # start the robot client first, then roll the camera and press Enter
+            input("\nPress Enter to start the first round (Ctrl+C to quit)... ")
         while rclpy.ok():
             node.run_once()
     except KeyboardInterrupt:
