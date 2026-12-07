@@ -49,27 +49,38 @@ percentage it got right and which notes it mixes up. It also lists each note's
 **level** (median peak, dB). The `v0`/`v1`/`v2` of one position should be clearly
 apart, a few dB each. If they're about the same, the robot isn't hitting harder
 for the faster strokes, and no matching can separate them. The fix for that is in
-`NOTES`: a bigger difference in stroke time or height. Expect the speeds
-(`v0`/`v1`/`v2`) to be easier to tell apart than the positions (`r0`..`r6`), which
-are only 2° apart on the same drum. If two notes are always confused, treat them
-as one.
+`NOTES`: a bigger difference in stroke time or height. If two notes are always
+confused, treat them as one.
 
-## 3. Transcribe a performance and play it back
+## 3. Record yourself, transcribe, and have the robot imitate it
 
-Record yourself, for example with `scripts/record.py` (edit its device and file name), then:
+Use the same mic, position and gain as the note library. Record yourself (no ROS
+needed). It counts down, then records for 6 s:
+
+```
+pixi run python3 scripts/record_take.py my_take.wav --device TONOR
+```
+
+Turn the recording into a score:
 
 ```
 pixi run python3 scripts/audio_to_score.py transcribe my_take.wav --db notes_db -o score.json
 ```
 
 This prints each hit's time, the matched note, and how confident the match is.
-**Check the hit count first.** A hit counts if it's at least 10% as loud as the
-loudest hit in the recording (`--height 0.1`). If ringing or noise adds extra
-hits, raise it (`--height 0.2`). If soft strokes go missing, lower it
-(`--height 0.05`). Then play it:
+**Check the hit count first** against what you played:
+- **Extra hits about 0.1–0.2 s after real ones:** stick bounces. Hits closer than
+  0.2 s after the previous one are already dropped. If bounces still get through,
+  raise that (`--min-gap 0.3`). If you play fast notes on purpose, lower it.
+- **Soft strokes missing:** lower `--height` (default `0.1`, i.e. 10% of the
+  loudest hit), e.g. `--height 0.05`.
+
+The last lines say whether `send_trajectory.py` can play the score. Then, with
+the driver running (stop the rhythm-loop `send_trajectory.py` if it's running):
 
 ```
 pixi run python3 scripts/send_trajectory.py --score score.json
 ```
 
+The arm takes 1 s to reach the first note, then plays the rest with your timing.
 `--score` with no file plays `MY_SCORE` from `send_trajectory.py`.

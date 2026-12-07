@@ -164,11 +164,29 @@ def snippet_features(snippets, fs=SAMPLE_RATE, frame=0.020, hop=0.010,
     return 10 * np.log10(bands + 1e-12).reshape(len(snippets), n_frames * n_bands)
 
 
-def analyze(x, fs=SAMPLE_RATE, pre=PRE, post=POST, times=None, **detect_kwargs):
+def drop_bounces(times, min_gap):
+    """Keep a hit only if it is at least `min_gap` s after the last kept one.
+
+    A stick bounce or ring right after a stroke is detected as a second hit,
+    and it can be as loud as a real soft stroke, so a loudness threshold can't
+    remove it. It always comes *right after* a stroke, though, so the earlier
+    hit of any close pair is the real one.
+    """
+    kept = []
+    for t in times:
+        if not kept or t - kept[-1] >= min_gap:
+            kept.append(t)
+    return np.array(kept, dtype=float)
+
+
+def analyze(x, fs=SAMPLE_RATE, pre=PRE, post=POST, times=None, min_gap=None, **detect_kwargs):
     """Hit times (s) in x, one feature row per hit, and each hit's peak level (dBFS).
-    Pass `times` to use known hit times instead of detecting them."""
+    Pass `times` to use known hit times instead of detecting them, and
+    `min_gap` to drop detected hits that follow another within that many s."""
     if times is None:
         times = refine_hits(x, detect_hits(x, fs, **detect_kwargs), fs)
+        if min_gap:
+            times = drop_bounces(times, min_gap)
     snippets = extract_snippets(x, times, fs, pre, post)
     levels = 20 * np.log10(np.abs(snippets).max(axis=1) + 1e-12)
     return times, snippet_features(snippets, fs), levels
@@ -336,9 +354,9 @@ def build_score(times, notes, lead_in=1.0):
     return [(n, round(float(g), 4)) for n, g in zip(notes, gaps)]
 
 
-def transcribe(x, db, lead_in=1.0, pre=PRE, post=POST, **detect_kwargs):
+def transcribe(x, db, lead_in=1.0, pre=PRE, post=POST, min_gap=0.2, **detect_kwargs):
     """Score for recording x. Returns (score, hit times, matches)."""
-    times, feats, _ = analyze(x, pre=pre, post=post, **detect_kwargs)
+    times, feats, _ = analyze(x, pre=pre, post=post, min_gap=min_gap, **detect_kwargs)
     matches = match(feats, db)
     return build_score(times, [m.note for m in matches], lead_in), times, matches
 
@@ -370,9 +388,11 @@ def save_score(score, path):
 def cmd_transcribe(args):
     db = load_database(args.db, pre=args.pre, post=args.post)
     x = load_wav(args.wav)
-    score, times, matches = transcribe(x, db, args.lead_in, args.pre, args.post, height=args.height)
+    score, times, matches = transcribe(x, db, args.lead_in, args.pre, args.post,
+                                       min_gap=args.min_gap, height=args.height)
 
-    print(f"{len(times)} hits in {args.wav} (threshold {args.height:.0%} of the loudest; "
+    print(f"{len(times)} hits in {args.wav} (hits closer than {args.min_gap} s after another "
+          f"are treated as bounces; threshold {args.height:.0%} of the loudest; "
           f"lower --height if soft hits are missing)")
     print("dist: how far each hit is from its note's closest database example, in units of how much\n"
           "repeat hits of one note vary (~1.4 = as close as two hits of the same note). A runner-up\n"
@@ -477,6 +497,9 @@ def main(argv=None):
     # it if ringing or room noise shows up as extra hits.
     t.add_argument("--height", type=float, default=0.1,
                    help="hit threshold in the recording, as a fraction of its loudest hit (default 0.1)")
+    t.add_argument("--min-gap", type=float, default=0.2,
+                   help="a hit this soon (s) after another is a stick bounce and is dropped; "
+                   "lower it if fast real notes go missing (default 0.2)")
     t.set_defaults(func=cmd_transcribe)
 
     c = sub.add_parser("check-db", parents=[window], help="how well the database's notes can be told apart")
