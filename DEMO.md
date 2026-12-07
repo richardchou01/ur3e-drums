@@ -22,10 +22,15 @@ The robot starts playing about 1 s after the recording ends. If you start
   timing at anything lower, and the rhythm will drag.
 - The drum and arm are in the usual spot. The first move goes to the
   rebound pose over 2 s.
-- Find the mic number (the TONOR is usually `0`):
+- Pick the mic. `--device` takes part of its name, e.g. `--device TONOR`, so you
+  don't need its number, which changes between machines and USB ports. If the name
+  doesn't match a recording device, the publisher prints the devices that can
+  record. To list every device:
   ```
   pixi run python3 -m sounddevice
   ```
+  In that list, the mic is the one with a non-zero number of inputs (`(1 in, 0 out)`
+  or similar).
 - **Build the action interface** (`drum_interfaces`). Without this you get
   `No module named 'drum_interfaces'`. Build it on each new machine, and again
   whenever pixi reinstalls the environment (after a `pixi.toml`/`pixi.lock` change):
@@ -53,7 +58,7 @@ The robot starts playing about 1 s after the recording ends. If you start
    ```
 4. Mic publisher. **Start this last**: it waits for Enter, so roll the camera first:
    ```
-   pixi run python3 scripts/audio_publisher.py --source mic --device 0
+   pixi run python3 scripts/audio_publisher.py --source mic --device TONOR
    ```
 
 Press Enter in terminal 4 and play along with the cues. Ctrl+C in terminal 3

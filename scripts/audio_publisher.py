@@ -77,11 +77,29 @@ class FileSource:
         return self.clip, self.sample_rate
 
 
+def input_devices():
+    """(number, name) for every device that can record."""
+    return [
+        (i, d["name"])
+        for i, d in enumerate(sd.query_devices())
+        if d["max_input_channels"] > 0
+    ]
+
+
 class MicSource:
-    def __init__(self, device=None, sample_rate=44100):
-        self.sd, self.device, self.sample_rate = sd, device, sample_rate
-        name = sd.query_devices(device, "input")["name"]
-        self.description = f"microphone '{name}'"
+    def __init__(self, device=None):
+        try:
+            info = sd.query_devices(device, "input")
+        except (ValueError, sd.PortAudioError) as e:
+            mics = "\n".join(f"  {i}: {name}" for i, name in input_devices())
+            raise SystemExit(
+                f"Can't record from --device {device!r}: {e}\n"
+                f"Devices that can record:\n{mics or '  (none found - is the mic plugged in?)'}\n"
+                "Pass one of these numbers, or part of the name, e.g. --device TONOR"
+            )
+        self.sd, self.device = sd, device
+        self.sample_rate = int(info["default_samplerate"])  # a rate the mic supports
+        self.description = f"microphone '{info['name']}' at {self.sample_rate} Hz"
 
     def record(self):
         audio = self.sd.rec(
@@ -154,9 +172,10 @@ def main():
     )
     p.add_argument(
         "--device",
-        type=int,
-        help="microphone number for --source mic "
-        "(list them: pixi run python3 -m sounddevice)",
+        type=lambda s: int(s) if s.isdigit() else s,
+        help="microphone for --source mic: its number or part of its name, "
+        "e.g. TONOR (default: the system's default input; "
+        "list them: pixi run python3 -m sounddevice)",
     )
     p.add_argument(
         "--sensitivity",
