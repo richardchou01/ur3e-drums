@@ -164,10 +164,58 @@ def snippet_features(snippets, fs=SAMPLE_RATE, frame=0.020, hop=0.010,
     return 10 * np.log10(bands + 1e-12).reshape(len(snippets), n_frames * n_bands)
 
 
-def analyze(x, fs=SAMPLE_RATE, pre=PRE, post=POST, **detect_kwargs):
-    """Hit times (s) in x, and one feature row per hit."""
-    times = refine_hits(x, detect_hits(x, fs, **detect_kwargs), fs)
-    return times, snippet_features(extract_snippets(x, times, fs, pre, post), fs)
+def analyze(x, fs=SAMPLE_RATE, pre=PRE, post=POST, times=None, **detect_kwargs):
+    """Hit times (s) in x, one feature row per hit, and each hit's peak level (dBFS).
+    Pass `times` to use known hit times instead of detecting them."""
+    if times is None:
+        times = refine_hits(x, detect_hits(x, fs, **detect_kwargs), fs)
+    snippets = extract_snippets(x, times, fs, pre, post)
+    levels = 20 * np.log10(np.abs(snippets).max(axis=1) + 1e-12)
+    return times, snippet_features(snippets, fs), levels
+
+
+# ---------------------------------------------------------------------------
+# Known hit times for database recordings
+# ---------------------------------------------------------------------------
+
+def hits_on_grid(x, hits, gap, lead, fs=SAMPLE_RATE, tol=0.05):
+    """Hit times for a recording of `hits` strokes `gap` s apart, the first
+    about `lead` s in (how record_notes.py plays them).
+
+    The detector can find extra hits (stick bounce, ringing, arm noise) or
+    miss some. The strokes' spacing is known, though, so this only uses the
+    detector to find where the grid starts (the recording and the arm don't
+    start at exactly the same moment), then snaps each grid time to its
+    stroke's attack. Returns (times, number detected, number on the grid).
+    """
+    expected = lead + gap * np.arange(hits)
+    detected = detect_hits(x, fs)
+    best = (0, float("inf"), 0.0)  # (-on grid, |offset|, offset): fewest misses, then smallest shift
+    for d in detected:
+        for e in expected:
+            off = d - e
+            if not -lead < off < 2 * gap:
+                continue
+            on = int(sum(np.min(np.abs(detected - (t + off))) <= tol for t in expected))
+            best = min(best, (-on, abs(off), off))
+    on_grid, off = -best[0], best[2]
+    if on_grid:  # centre the grid on the hits it matched
+        grid = expected + off
+        resid = [detected[np.argmin(np.abs(detected - t))] - t for t in grid]
+        resid = [r for r in resid if abs(r) <= tol]
+        off += float(np.median(resid))
+    times = refine_hits(x, expected + off, fs, search=0.03)
+    return times, len(detected), on_grid
+
+
+def hits_path(wav):
+    """Where the known hit times of a database recording are kept."""
+    return Path(wav).with_suffix(".hits.json")
+
+
+def save_hits(wav, times, detected, on_grid):
+    hits_path(wav).write_text(json.dumps(
+        {"hits": [round(float(t), 5) for t in times], "detected": detected, "on_grid": on_grid}))
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +228,8 @@ class NoteDatabase:
     labels: np.ndarray    # (n_hits,) note name of each row
     sources: list         # (wav path, hit time) of each row, to track down bad examples
     scale: np.ndarray     # (n_features,) how much each feature varies between hits of one note
+    levels: np.ndarray    # (n_hits,) peak level of each hit, dBFS
+    labelled_files: int   # files whose hit times came from a .hits.json, not the detector
 
 
 def within_note_scale(features, labels, min_db=1.0):
@@ -199,18 +249,28 @@ def within_note_scale(features, labels, min_db=1.0):
 
 
 def load_database(db_dir, pre=PRE, post=POST, **detect_kwargs):
-    """Every hit in db_dir/<note name>/*.wav, labelled with its folder's name."""
-    feats, labels, sources = [], [], []
+    """Every hit in db_dir/<note name>/*.wav, labelled with its folder's name.
+
+    Hit times come from the recording's .hits.json (written by record_notes.py
+    or `label-db`) when there is one, else from the detector.
+    """
+    feats, labels, sources, levels, labelled = [], [], [], [], 0
     for note_dir in sorted(p for p in Path(db_dir).iterdir() if p.is_dir()):
         for wav in sorted(note_dir.glob("*.wav")):
-            times, f = analyze(load_wav(wav), pre=pre, post=post, **detect_kwargs)
+            known = None
+            if hits_path(wav).exists():
+                known = np.array(json.loads(hits_path(wav).read_text())["hits"])
+                labelled += 1
+            times, f, lv = analyze(load_wav(wav), pre=pre, post=post, times=known, **detect_kwargs)
             feats.append(f)
+            levels.append(lv)
             labels += [note_dir.name] * len(times)
             sources += [(str(wav), float(t)) for t in times]
     if not labels:
         raise ValueError(f"no hits found in {db_dir}/<note name>/*.wav")
     features, labels = np.concatenate(feats), np.array(labels)
-    return NoteDatabase(features, labels, sources, within_note_scale(features, labels))
+    return NoteDatabase(features, labels, sources, within_note_scale(features, labels),
+                        np.concatenate(levels), labelled)
 
 
 @dataclass
@@ -278,7 +338,7 @@ def build_score(times, notes, lead_in=1.0):
 
 def transcribe(x, db, lead_in=1.0, pre=PRE, post=POST, **detect_kwargs):
     """Score for recording x. Returns (score, hit times, matches)."""
-    times, feats = analyze(x, pre=pre, post=post, **detect_kwargs)
+    times, feats, _ = analyze(x, pre=pre, post=post, **detect_kwargs)
     matches = match(feats, db)
     return build_score(times, [m.note for m in matches], lead_in), times, matches
 
@@ -342,8 +402,16 @@ def cmd_check_db(args):
     files = {path for path, _ in db.sources}
     counts = Counter(db.labels)
     print(f"{args.db}: {len(counts)} notes, {len(db.labels)} hits from {len(files)} files")
+    if db.labelled_files < len(files):
+        print(f"  {len(files) - db.labelled_files} files have no .hits.json, so their hits come "
+              "from the detector and may include extra ones; run label-db to fix")
+    print("  level: median peak of the note's hits, dBFS (+/- spread). If the speeds of one\n"
+          "  position (v0/v1/v2) have about the same level, the robot isn't playing them\n"
+          "  differently enough for matching to tell them apart.")
     for note in sorted(counts):
-        print(f"  {note:<8} {counts[note]:>4} hits")
+        lv = db.levels[db.labels == note]
+        spread = (np.percentile(lv, 75) - np.percentile(lv, 25)) / 2
+        print(f"  {note:<8} {counts[note]:>4} hits   level {np.median(lv):6.1f} dB (+/- {spread:.1f})")
     if len(counts) < 2:
         return
 
@@ -356,6 +424,36 @@ def cmd_check_db(args):
         print("Most often mistaken (actual -> matched as):")
         for (actual, got), n in confusions.most_common(10):
             print(f"  {actual:<8} -> {got:<8} {n:>3}x")
+
+
+def label_file(wav, hits, gap, lead):
+    """Find and save the known hit times of one database recording.
+    Returns a one-line report, and whether the file needs a listen."""
+    times, detected, on_grid = hits_on_grid(load_wav(wav), hits, gap, lead)
+    save_hits(wav, times, detected, on_grid)
+    suspect = on_grid < hits - 2  # the grid fit is shaky
+    note = ""
+    if detected > hits:
+        note += f"  ({detected - hits} extra ignored)"
+    if suspect:
+        note += "  CHECK: few hits line up with the stroke spacing; re-record this one"
+    return f"{wav}: detector found {detected}, {on_grid}/{hits} on the grid{note}", suspect
+
+
+def cmd_label_db(args):
+    wavs = sorted(Path(args.db).glob("*/*.wav"))
+    if not wavs:
+        raise SystemExit(f"no recordings in {args.db}/<note name>/*.wav")
+    suspect = []
+    for wav in wavs:
+        if hits_path(wav).exists() and not args.force:
+            continue
+        line, bad = label_file(wav, args.hits, args.gap, args.lead)
+        print(line)
+        if bad:
+            suspect.append(wav)
+    print(f"\nLabelled {args.db}. {len(suspect)} file(s) to check."
+          f" Next: check-db {args.db}")
 
 
 def main(argv=None):
@@ -384,6 +482,17 @@ def main(argv=None):
     c = sub.add_parser("check-db", parents=[window], help="how well the database's notes can be told apart")
     c.add_argument("db", help="note database folder")
     c.set_defaults(func=cmd_check_db)
+
+    lab = sub.add_parser(
+        "label-db",
+        help="save the real hit times of record_notes.py recordings (.hits.json), "
+        "so check-db and transcribe ignore extra detected hits")
+    lab.add_argument("db", help="note database folder")
+    lab.add_argument("--hits", type=int, default=8, help="strokes per recording (record_notes.py --hits, default 8)")
+    lab.add_argument("--gap", type=float, default=0.5, help="seconds between strokes (record_notes.py --gap, default 0.5)")
+    lab.add_argument("--lead", type=float, default=0.5, help="seconds before the first stroke (record_notes.py --lead, default 0.5)")
+    lab.add_argument("--force", action="store_true", help="redo files that already have a .hits.json")
+    lab.set_defaults(func=cmd_label_db)
 
     args = parser.parse_args(argv)
     args.func(args)

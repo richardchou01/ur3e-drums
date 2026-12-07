@@ -35,7 +35,7 @@ from scipy.io import wavfile
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 from audio_publisher import MicSource, sd
-from audio_to_score import detect_hits, load_wav
+from audio_to_score import label_file
 from send_trajectory import (
     NOTES,
     build_trajectory,
@@ -108,8 +108,8 @@ class ArmClient(Node):
 
 
 def record_note(arm, mic, name, path, args):
-    """Play one note `args.hits` times while recording; save to `path`.
-    Returns how many hits audio_to_score.py finds in the recording."""
+    """Play one note `args.hits` times while recording; save to `path` and
+    its hit times to a .hits.json beside it. Returns (report line, suspect)."""
     points, warnings = build_trajectory(
         note_score(name, args.hits, args.gap, args.lead)
     )
@@ -140,7 +140,8 @@ def record_note(arm, mic, name, path, args):
         )
     # raw levels, not normalised: loudness is how velocities are told apart
     wavfile.write(path, mic.sample_rate, (np.clip(x, -1, 1) * 32767).astype(np.int16))
-    return len(detect_hits(load_wav(path)))
+    # save where the strokes really are, so extra detected hits are ignored
+    return label_file(path, args.hits, args.gap, args.lead)
 
 
 def main():
@@ -198,11 +199,10 @@ def main():
                 time.sleep(0.3)  # let the move's noise die down
 
                 path = next_take_path(args.db, name)
-                heard = record_note(arm, mic, name, path, args)
-                status = "ok" if heard == args.hits else "CHECK"
-                log.info(f"[take {take}/{args.takes}] {name}: {path}  heard {heard}/{args.hits} hits  {status}")
-                if heard != args.hits:
-                    bad.append((path, heard))
+                report, suspect = record_note(arm, mic, name, path, args)
+                log.info(f"[take {take}/{args.takes}] {report}")
+                if suspect:
+                    bad.append(path)
     except KeyboardInterrupt:
         arm.stop()
         log.info("Stopped. Files already saved are kept; run again to add more takes.")
@@ -212,12 +212,12 @@ def main():
 
     if bad:
         print(
-            "\nThese recordings don't have the expected number of hits, so they'll add "
-            "wrong examples to the database. Listen to them, then delete them and "
-            "re-record just those notes with --notes NAME ..."
+            "\nIn these recordings few hits line up with the stroke spacing, so their "
+            "hit times may be wrong. Listen to them, then delete them (the .wav and "
+            ".hits.json) and re-record just those notes with --notes NAME ..."
         )
-        for path, heard in bad:
-            print(f"  {path}: heard {heard}/{args.hits}")
+        for path in bad:
+            print(f"  {path}")
     print(f"\nNext: pixi run python3 scripts/audio_to_score.py check-db {args.db}")
 
 

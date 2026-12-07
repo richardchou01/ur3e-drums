@@ -24,9 +24,17 @@ pixi run python3 scripts/record_notes.py --device TONOR
 
 - Set the mic position and gain the way you'll record performances, and **don't
   change them afterwards**. Loudness is how `v0`/`v1`/`v2` are told apart.
-- Each recording logs `heard N/8 hits`. Any marked `CHECK` are listed at
-  the end. Delete those files and re-record just those notes:
+- Each recording logs how many hits the detector found and how many line up with
+  the 8 strokes. Extra detected hits (stick bounce, ringing) are expected and
+  ignored. The real stroke times are saved next to each recording as
+  `takeN.hits.json`, and the matcher uses those. Recordings marked `CHECK` are listed at the
+  end. Delete them (`.wav` and `.hits.json`) and re-record just those notes:
   `--notes r3_v1 r5_v0`.
+- Recordings made before `.hits.json` existed still work. Run this once and the
+  extra hits in them are ignored too:
+  ```
+  pixi run python3 scripts/audio_to_score.py label-db notes_db
+  ```
 - Running it again adds `take3`, `take4`, ... More takes make matching more reliable.
 - Try a small set first: `--notes r0_v0 r0_v2 r6_v0 r6_v2 --takes 1`.
 
@@ -37,7 +45,11 @@ pixi run python3 scripts/audio_to_score.py check-db notes_db
 ```
 
 This matches every recorded hit against the other takes, then prints the
-percentage it got right and which notes it mixes up. Expect the speeds
+percentage it got right and which notes it mixes up. It also lists each note's
+**level** (median peak, dB). The `v0`/`v1`/`v2` of one position should be clearly
+apart, a few dB each. If they're about the same, the robot isn't hitting harder
+for the faster strokes, and no matching can separate them. The fix for that is in
+`NOTES`: a bigger difference in stroke time or height. Expect the speeds
 (`v0`/`v1`/`v2`) to be easier to tell apart than the positions (`r0`..`r6`), which
 are only 2° apart on the same drum. If two notes are always confused, treat them
 as one.
