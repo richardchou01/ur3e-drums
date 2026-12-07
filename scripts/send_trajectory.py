@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 from dataclasses import dataclass
 
@@ -216,6 +217,13 @@ beat = 60/bpm
 #MY_SCORE = [("r0_v0", beat),("r0_v2", beat),("r0_v0", beat),("r0_v2", beat),("r0_v0", beat/2),("r0_v2", beat/2),("r6_v2", beat),("r0_v0", beat/2),("r0_v2", beat/2),("r6_v2", beat)]
 #MY_SCORE = [("r0_v0", beat), ("r1_v0", beat/4), ("r1_v1", beat*(3/4)), ("r2_v0", beat), ("r6_v2", beat)]
 MY_SCORE = [("r6_v2", beat)]
+
+
+def load_score(path):
+    """Read a score saved as JSON: a list of [note name, gap seconds]
+    (e.g. written by audio_to_score.py)."""
+    with open(path) as f:
+        return [(name, float(gap)) for name, gap in json.load(f)]
 
 
 # ---------------------------------------------------------------------------
@@ -508,17 +516,25 @@ def main():
     p = argparse.ArgumentParser(description="Play back heard hits on the drum.")
     p.add_argument(
         "--score",
-        action="store_true",
-        help="play MY_SCORE once and exit, instead of looping on the beat server",
+        nargs="?",
+        const="MY_SCORE",
+        metavar="SCORE_JSON",
+        help="play a score once and exit, instead of looping on the beat server: "
+        "a JSON file from audio_to_score.py, or MY_SCORE if no file is given",
     )
     args, _ = p.parse_known_args()  # leave any ROS arguments alone
+
+    score = None
+    if args.score is not None:
+        score = MY_SCORE if args.score == "MY_SCORE" else load_score(args.score)
+        build_trajectory(score)  # fail here, before ROS starts, if it can't be played
 
     rclpy.init(
         signal_handler_options=SignalHandlerOptions.NO
     )  # we handle Ctrl+C ourselves
     node = TrajectoryClient()
-    if args.score:
-        node.play_score_once(MY_SCORE)
+    if score is not None:
+        node.play_score_once(score)
     else:
         node.move_to_ready()
     try:
