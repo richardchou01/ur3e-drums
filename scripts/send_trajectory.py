@@ -1,3 +1,4 @@
+import argparse
 import math
 from dataclasses import dataclass
 
@@ -205,6 +206,18 @@ NOTES = {
 RHYTHM_NOTE = "r0_v0"
 
 
+# A score is a list of (note name, seconds since the previous hit).
+# For the first note, "the previous hit" is the start of the trajectory, so
+# its gap is the lead-in time the arm gets to travel from wherever it is.
+#
+# Played once with `--score` (for testing strokes); the loop doesn't use it.
+bpm = 120
+beat = 60/bpm
+#MY_SCORE = [("r0_v0", beat),("r0_v2", beat),("r0_v0", beat),("r0_v2", beat),("r0_v0", beat/2),("r0_v2", beat/2),("r6_v2", beat),("r0_v0", beat/2),("r0_v2", beat/2),("r6_v2", beat)]
+#MY_SCORE = [("r0_v0", beat), ("r1_v0", beat/4), ("r1_v1", beat*(3/4)), ("r2_v0", beat), ("r6_v2", beat)]
+MY_SCORE = [("r6_v2", beat)]
+
+
 # ---------------------------------------------------------------------------
 # Trajectory building (pure Python, no ROS, so it can be tested on its own)
 # ---------------------------------------------------------------------------
@@ -348,6 +361,7 @@ class TrajectoryClient(Node):
         self.arm_handle = None
         self.retry_timer = None
         self.waiting_logged = False
+        self.one_shot = False  # True: play one score and exit instead of looping
 
     def move_to_ready(self):
         self.client.wait_for_server()
@@ -434,6 +448,14 @@ class TrajectoryClient(Node):
                 f"Skipped {len(dropped)} hits too close to the previous one: "
                 + ", ".join(f"{t:.2f}" for t in dropped)
             )
+        self.send_score(score)
+
+    def play_score_once(self, score):
+        self.one_shot = True
+        self.get_logger().info(f"Playing a {len(score)}-note test score, then exiting")
+        self.send_score(score)
+
+    def send_score(self, score):
         points, warnings = build_trajectory(score)
         for w in warnings + speed_warnings(points):
             self.get_logger().warn(w)
@@ -470,6 +492,9 @@ class TrajectoryClient(Node):
                 f"Arm stopped early: error {result.error_code} {result.error_string}"
             )
         self.arm_handle = None
+        if self.one_shot:
+            rclpy.shutdown()
+            return
         self.request_beats()  # loop: ask for the next recording's hits
 
     def stop(self):
@@ -480,11 +505,22 @@ class TrajectoryClient(Node):
 
 
 def main():
+    p = argparse.ArgumentParser(description="Play back heard hits on the drum.")
+    p.add_argument(
+        "--score",
+        action="store_true",
+        help="play MY_SCORE once and exit, instead of looping on the beat server",
+    )
+    args, _ = p.parse_known_args()  # leave any ROS arguments alone
+
     rclpy.init(
         signal_handler_options=SignalHandlerOptions.NO
     )  # we handle Ctrl+C ourselves
     node = TrajectoryClient()
-    node.move_to_ready()
+    if args.score:
+        node.play_score_once(MY_SCORE)
+    else:
+        node.move_to_ready()
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
