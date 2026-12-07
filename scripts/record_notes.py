@@ -70,7 +70,7 @@ class ArmClient(Node):
             FollowJointTrajectory,
             "/scaled_joint_trajectory_controller/follow_joint_trajectory",
         )
-        self.handle = None
+        self.goal_handle = None  # not `handle`: rclpy's Node owns that name
 
     def play(self, points):
         self.client.wait_for_server()
@@ -87,10 +87,10 @@ class ArmClient(Node):
         handle = future.result()
         if not handle.accepted:
             raise RuntimeError("Arm rejected the trajectory")
-        self.handle = handle
+        self.goal_handle = handle
         result_future = handle.get_result_async()
         rclpy.spin_until_future_complete(self, result_future)
-        self.handle = None
+        self.goal_handle = None
         result = result_future.result().result
         if result.error_code != FollowJointTrajectory.Result.SUCCESSFUL:
             raise RuntimeError(
@@ -101,8 +101,8 @@ class ArmClient(Node):
         self.play([(seconds, positions)])
 
     def stop(self):
-        if self.handle is not None:
-            future = self.handle.cancel_goal_async()
+        if self.goal_handle is not None:
+            future = self.goal_handle.cancel_goal_async()
             rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
             self.get_logger().info("Stopped the arm")
 
